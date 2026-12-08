@@ -346,7 +346,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   const pdf = useExportPdf(onError);
 
   // Declared before the saver, which closes over it to reload after a conflict.
-  const loadBoardRef = useRef<((silent?: boolean) => Promise<void>) | null>(null);
+  const loadBoardRef = useRef<((silent?: boolean, initial?: boolean) => Promise<void>) | null>(null);
 
   /**
    * Async writes that have already started but whose result isn't on the server yet.
@@ -383,26 +383,30 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   /** Guards the fork so a slow first load can't start it twice. */
   const forkingRef = useRef(false);
 
-  const loadBoard = useCallback(async (silent = false) => {
+  /** When the board last finished loading, so a burst of focus events reloads it once. */
+  const lastLoadedAtRef = useRef(0);
+
+  const loadBoard = useCallback(async (silent = false, initial = false) => {
     if (!repo || !identity) return;
     if (!silent) setIsLoading(true);
     try {
+      let result = await repo.load(identity, currentUserId);
       // An empty board with a template behind it is forked before anything is shown, so
       // nobody sees the "add your first section" state for a board that is about to have
-      // five. Guarded on emptiness, so a reload after the fork is an ordinary load.
-      if (identity.templateMoodboardId && !forkingRef.current) {
-        const existing = await repo.load(identity, currentUserId);
-        if (existing.board.sections.length === 0) {
-          forkingRef.current = true;
-          await repo.cloneInto(identity.templateMoodboardId, identity.moodboardId, identity.businessId);
-        }
+      // five. Only the first load checks: a board that has already been opened exists, and
+      // a refresh that re-asked would read the board twice for nothing.
+      if (
+        initial &&
+        identity.templateMoodboardId &&
+        !forkingRef.current &&
+        result.board.sections.length === 0
+      ) {
+        forkingRef.current = true;
+        await repo.cloneInto(identity.templateMoodboardId, identity.moodboardId, identity.businessId);
+        result = await repo.load(identity, currentUserId);
       }
-      const {
-        board: loaded,
-        versions,
-        lockedSlideIds: locked,
-        voteRowIds,
-      } = await repo.load(identity, currentUserId);
+      const { board: loaded, versions, lockedSlideIds: locked, voteRowIds } = result;
+      lastLoadedAtRef.current = Date.now();
       versionsRef.current = versions;
       setLockedSlideIds(locked);
       voteRowsRef.current = voteRowIds;
@@ -438,7 +442,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   loadBoardRef.current = loadBoard;
 
   useEffect(() => {
-    void loadBoard();
+    void loadBoard(false, true);
   }, [loadBoard]);
 
   // Without a repo the board is seed data, which is ready immediately. Still announce it:
@@ -484,6 +488,9 @@ export function BoardProvider({ children }: { children: ReactNode }) {
       // fires this the moment the picker closes — while the upload is still running.
       // Reloading then reads a board without the new image and throws the local one away.
       if (inFlightWritesRef.current > 0) return;
+      // Coming back to the tab fires both focus and visibilitychange, and opening the board
+      // can fire focus right after its first load. A board read a moment ago is current.
+      if (Date.now() - lastLoadedAtRef.current < 2000) return;
       running = true;
       try {
         // Waits for any in-flight save too, so a reload can't land on top of one.
